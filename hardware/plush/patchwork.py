@@ -27,17 +27,18 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kit_cubes import load_filaments, _lab          # noqa: E402
+import baijia                                        # noqa: E402
 
-CELL, SEAM, MODE, COARSE = 35.0, 7.0, 'blocks', 2
+CELL, SEAM, MODE, COARSE, STYLE = 35.0, 7.0, 'blocks', 2, 'gingham'   # STYLE: gingham | baijia (百家衣 pieced cloth)
 A4 = (210.0, 297.0)
 PAGE = (297.0, 210.0)                                           # the 1:1 piece pages are landscape (longer strips per page)
 MARGIN = 10.0
 MAX_CHUNK = 5                                                   # cells of a strip that fit on one page
 
 
-def configure(cell=35.0, seam=7.0, mode='blocks', coarse=2):
-    global CELL, SEAM, MODE, COARSE, MAX_CHUNK
-    CELL, SEAM, MODE, COARSE = float(cell), float(seam), mode, int(coarse)
+def configure(cell=35.0, seam=7.0, mode='blocks', coarse=2, style='gingham'):
+    global CELL, SEAM, MODE, COARSE, MAX_CHUNK, STYLE
+    CELL, SEAM, MODE, COARSE, STYLE = float(cell), float(seam), mode, int(coarse), style
     MAX_CHUNK = int((PAGE[0] - 2 * MARGIN - 2 * SEAM) // CELL)
 KIT_PALETTE = ['white', 'deep-green', 'serene', 'rouge-snow', 'lavender', 'purple']
 # ---- fabrics: the plush is cut from gingham (花格子布), not the kit's solid colours. Each kit colour
@@ -297,7 +298,7 @@ def main(vox_path, out, filmap_path, extra=None):
                'cells': [[*k, c] for k, c in cells.items()], 'pieces': pieces},
               open(f'{out}/patchwork.json', 'w'), ensure_ascii=False, indent=0, default=list)
     write_pdf(cells, dims, pieces, byid, eye, out, other, d.get('design') or {}, d.get('cutouts') or [], d.get('pads') or [], extra)
-    preview(cells, byid, out, (d.get('design') or {}).get('views'), d.get('cutouts') or [], eye)
+    preview(cells, byid, out, (d.get('design') or {}).get('views'), d.get('cutouts') or [], eye, pieces)
     tally = defaultdict(lambda: [0, 0])
     for p in pieces:
         tally[p['col']][0] += 1; tally[p['col']][1] += p['n']
@@ -307,6 +308,114 @@ def main(vox_path, out, filmap_path, extra=None):
     for fid, (n, a) in sorted(tally.items(), key=lambda kv: -kv[1][1]):
         print(f"  {byid[fid]['zh']:5s} {n:3d} pieces  {a:4d} cells  ≈ {a * CELL * CELL / 100:.0f} cm²")
     return cells, pieces
+
+
+# ------------------------------------------------------------------ 百家衣 helpers
+def strip_asc(p, i):
+    """does face i of a strip run with its own u axis (c0→c1) along the strip direction?"""
+    fc = p['faces'][i]; c = face_corners(*fc); n = len(p['faces'])
+    prv = set(face_corners(*p['faces'][(i - 1) % n])) if n > 1 else set()
+    nxt = set(face_corners(*p['faces'][(i + 1) % n])) if n > 1 else set()
+    if tuple(c[0]) in prv and tuple(c[3]) in prv:
+        return True
+    if tuple(c[1]) in nxt and tuple(c[2]) in nxt:
+        return True
+    return False
+
+
+def strip_binding(p, i, pieces, cells):
+    """(top, bottom): black binding where this strip cell meets a flat (a step) or another cloth zone"""
+    fc = p['faces'][i]; y = fc[3]
+    def side(name, dy):
+        for o, s0, e0 in p['nb'].get(name, []):
+            if s0 <= i <= e0 and o and pieces[o - 1]['kind'] == 'flat':
+                return True
+        return baijia.ZONE_ROW.get(y + dy, 'cap') != baijia.ZONE_ROW.get(y, 'cap') and any(k[1] == y + dy for k in cells)
+    return side('top', 1), side('bottom', -1)
+
+
+def cloth_at(face, p, i, lu, lv, pieces, cells):
+    """colour of the 百家衣 cloth at a point of a face (lu, lv in 0..1 along the face's own u, v axes)"""
+    zone = baijia.zone_of(face, CELL)
+    axis, sign, x, y, z = face
+    if p['kind'] == 'strip':
+        asc = strip_asc(p, i)
+        u = (i + (lu if asc else 1 - lu)) * CELL; v = (y + lv) * CELL
+        top, bot = strip_binding(p, i, pieces, cells)
+        if (top and lv * CELL > CELL - baijia.BIND) or (bot and lv * CELL < baijia.BIND):
+            return baijia.PALETTE['black']
+        if zone == 'face':                                              # framed red panel over the three front faces
+            fr = baijia.FRAME
+            if u < fr or u > 3 * CELL - fr or v < 1 * CELL + fr or v > 4 * CELL - fr:
+                return baijia.PALETTE['black']
+            return baijia.PALETTE['red']
+    else:
+        U = (x - p['u0'] + lu) * CELL; V = (z - p['v0'] + lv) * CELL
+        if U < baijia.BIND or U > p['w'] * CELL - baijia.BIND or V < baijia.BIND or V > p['h'] * CELL - baijia.BIND:
+            return baijia.PALETTE['black']
+        u, v = (x + lu) * CELL, (z + lv) * CELL
+    return baijia.sample(u, v, zone)
+
+
+def paint_baijia(ax, it, x, y, w, h, pieces, cells, Rectangle, Polygon):
+    """1:1 piece fill in 百家衣 style: tumbling blocks per zone run, panels, binding bands"""
+    p = it['p']
+    idx = list(range(it['a'], it['b'])) if p['kind'] == 'strip' else None
+    cellrects = []                                                  # (page rect, zone, face, i)
+    if p['kind'] == 'strip':
+        for k, i in enumerate(idx):
+            cellrects.append(((x + SEAM + k * CELL, y + SEAM, CELL, CELL), baijia.zone_of(p['faces'][i], CELL), p['faces'][i], i))
+    else:
+        for fc in p['faces']:
+            i, j = fc[2] - p['u0'], fc[4] - p['v0']
+            cellrects.append(((x + SEAM + i * CELL, y + SEAM + (it['h'] - 1 - j) * CELL, CELL, CELL), baijia.zone_of(fc, CELL), fc, None))
+    # 1. block cloth: one clip per zone run (so the cubes run across the cells)
+    runs = []
+    for r, zone, fc, i in cellrects:
+        if zone in ('face', 'back', 'base'):
+            continue
+        if runs and runs[-1][1] == zone and p['kind'] == 'strip' and abs(runs[-1][0][0] + runs[-1][0][2] - r[0]) < 1e-6:
+            rx, ry, rw, rh = runs[-1][0]; runs[-1][0] = (rx, ry, rw + CELL, rh)
+        else:
+            runs.append([r, zone, fc])
+    if p['kind'] == 'flat' and runs:
+        runs = [[(x, y, w, h), runs[0][1], runs[0][2]]]
+    for (rx, ry, rw, rh), zone, fc in runs:
+        rx0 = rx - (SEAM if abs(rx - (x + SEAM)) < 1e-6 else 0); rx1 = rx + rw + (SEAM if abs(rx + rw - (x + w - SEAM)) < 1e-6 else 0)
+        ry0, ry1 = y, y + h
+        if p['kind'] == 'strip':
+            du = it['a'] * CELL + (rx - (x + SEAM)); vtop = (p['row'] + 1) * CELL
+            u0 = du - SEAM; u1 = du + rw + SEAM; v0 = vtop - CELL - SEAM; v1 = vtop + SEAM
+            tf = lambda u, v: (rx + (u - du), y + SEAM + (vtop - v))
+        else:
+            vtop = (p['v0'] + p['h']) * CELL; du = p['u0'] * CELL
+            u0 = du - SEAM; u1 = du + p['w'] * CELL + SEAM; v0 = vtop - p['h'] * CELL - SEAM; v1 = vtop + SEAM
+            tf = lambda u, v: (x + SEAM + (u - du), y + SEAM + (vtop - v))
+        for poly, col in baijia.cubes(u0, v0, u1, v1, zone):
+            pts = baijia.clip_rect([tf(u, v) for u, v in poly], rx0, ry0, rx1, ry1)
+            if pts:
+                ax.add_patch(Polygon(pts, closed=True, fc=col, ec='#1d1c19', lw=0.25))
+    # 2. panels and binding per cell
+    for (cx, cy, cw, ch), zone, fc, i in cellrects:
+        if zone == 'base':
+            ax.add_patch(Rectangle((cx, cy), cw, ch, fc=baijia.PALETTE['navy'], ec='none'))
+        elif zone == 'back':
+            ax.add_patch(Rectangle((cx, cy), cw, ch, fc=baijia.PALETTE['black'], ec='none'))
+        elif zone == 'face':
+            ax.add_patch(Rectangle((cx, cy), cw, ch, fc=baijia.PALETTE['red'], ec='none'))
+            k = (fc[2] - 2); fr = baijia.FRAME                       # frame on the outer edges of the 3×3 panel
+            if fc[3] == 1: ax.add_patch(Rectangle((cx, cy + ch - fr), cw, fr, fc=baijia.PALETTE['black'], ec='none'))
+            if fc[3] == 3: ax.add_patch(Rectangle((cx, cy), cw, fr, fc=baijia.PALETTE['black'], ec='none'))
+            if k == 0: ax.add_patch(Rectangle((cx, cy), fr, ch, fc=baijia.PALETTE['black'], ec='none'))
+            if k == 2: ax.add_patch(Rectangle((cx + cw - fr, cy), fr, ch, fc=baijia.PALETTE['black'], ec='none'))
+        if p['kind'] == 'strip':
+            top, bot = strip_binding(p, i, pieces, cells)
+            if top: ax.add_patch(Rectangle((cx, cy), cw, baijia.BIND, fc=baijia.PALETTE['black'], ec='none'))
+            if bot: ax.add_patch(Rectangle((cx, cy + ch - baijia.BIND), cw, baijia.BIND, fc=baijia.PALETTE['black'], ec='none'))
+    if p['kind'] == 'flat':
+        b = baijia.BIND
+        for r in [(x + SEAM, y + SEAM, w - 2 * SEAM, b), (x + SEAM, y + h - SEAM - b, w - 2 * SEAM, b), (x + SEAM, y + SEAM, b, h - 2 * SEAM), (x + w - SEAM - b, y + SEAM, b, h - 2 * SEAM)]:
+            ax.add_patch(Rectangle(r[:2], r[2], r[3], fc=baijia.PALETTE['black'], ec='none'))
 
 
 # ------------------------------------------------------------------ pdf
@@ -328,6 +437,7 @@ def gingham(ax, x, y, w, h, fab, Rect):
 
 
 def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads, extra):
+    BAIJIA = STYLE == 'baijia'
     import matplotlib
     matplotlib.use('Agg')
     matplotlib.rcParams['font.family'] = 'sans-serif'
@@ -335,7 +445,7 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
     matplotlib.rcParams['font.monospace'] = ['Noto Sans Mono CJK SC', 'WenQuanYi Zen Hei Mono', 'WenQuanYi Zen Hei', 'DejaVu Sans Mono']
     import matplotlib.pyplot as plt
     from matplotlib.backends.backend_pdf import PdfPages
-    from matplotlib.patches import Rectangle
+    from matplotlib.patches import Rectangle, Polygon
     hexof = lambda fid: byid[fid]['hex']
     ink = lambda fid: '#1d1c19'
     W, H, D = dims
@@ -361,8 +471,24 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
         for ln in lines:
             fig.text(0.08, y, ln, fontsize=9.3, color='#33312b'); y -= 0.024
         y -= 0.015
-        fig.text(0.08, y, '用布量(含 25% 缝份与余量)', fontsize=11, weight='bold'); y -= 0.03
-        for fid, (n, a) in sorted(tally.items(), key=lambda kv: -kv[1][1]):
+        if BAIJIA:
+            fig.text(0.08, y, '要先拼好的「百家布」(按面积,含 15% 余量)', fontsize=11, weight='bold'); y -= 0.03
+            zc = defaultdict(int)
+            for p in pieces:
+                for fc in p['faces']:
+                    zc[baijia.zone_of(fc, CELL)] += 1
+            zname = {'cap': '伞盖', 'brim': '伞沿', 'body': '身体(两侧)', 'face': '脸 · 红缎一整块 + 黑滚边框', 'back': '后背 · 黑缎一整块', 'base': '底座和脚 · 藏蓝缎'}
+            for zn in ('cap', 'brim', 'body', 'face', 'back', 'base'):
+                a = zc[zn] * CELL * CELL / 100
+                if zn in ('cap', 'brim', 'body'):
+                    n, rh = baijia.yardage(a)
+                    fig.text(0.08, y, f'{zname[zn]:8s} {a:5.0f} cm²  → 六角三菱约 {n:4d} 片菱形(每片 {rh:.1f} cm²,边长 {baijia.S:.0f} mm):顶 {n // 3} 浅 · 左 {n // 3} 中 · 右 {n // 3} 深', fontsize=9.3, family='monospace'); y -= 0.026
+                else:
+                    fig.text(0.08, y, f'{zname[zn]:8s} {a * 1.15:5.0f} cm²', fontsize=9.3, family='monospace'); y -= 0.026
+            y -= 0.01
+            fig.text(0.08, y, '颜色(百家衣的规矩):红辟邪 · 蓝「拦」· 绿「留」;前襟红、后背黑、底座蓝;其余高饱和缎子随意,越杂越好,每片菱形都可以是不同人给的布。', fontsize=9, color='#33312b'); y -= 0.024
+            fig.text(0.08, y, '菱形模板在下一页(1:1,含缝份)。先把菱形拼成一大块布,再把这里的裁片放上去剪;黑滚边缝在台阶的棱上(裁片上黑色窄条处)。', fontsize=9, color='#33312b'); y -= 0.024
+        for fid, (n, a) in (sorted(tally.items(), key=lambda kv: -kv[1][1]) if not BAIJIA else []):
             cm2 = a * CELL * CELL / 100 * 1.25
             fig.patches.append(Rectangle((0.08, y - 0.004), 0.03, 0.018, transform=fig.transFigure, fc=byid[fid]['light'], ec='#bbb'))
             for q in range(3):
@@ -371,7 +497,7 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
                      fontsize=9.5, family='monospace'); y -= 0.028
         y -= 0.015
         fig.text(0.08, y, '缝法', fontsize=11, weight='bold'); y -= 0.028
-        steps = ['1. 剪好所有布片,正面用水消笔写上编号;围条太长的分成了 a / b / c 段,先把同一条的几段接成一圈。',
+        steps = (design.get('steps') or []) + ['1. 剪好所有布片,正面用水消笔写上编号;围条太长的分成了 a / b / c 段,先把同一条的几段接成一圈。',
                  '2. 从最下面一层开始:围条首尾相接缝成一圈,再把这一层的平片(台阶面)按编号缝到围条的上边或下边。',
                  '3. 一层一层往上缝,每条围条的上边对着上一层围条的下边或台阶平片;凸角处把布折过去,凹角剪一刀牙口。',
                  '4. 顶上最后一块平片留一边不缝,翻面;铜箔先缝在对应布片内侧;装内芯、喇叭、电池、加重片;封口缝上拉链。',
@@ -384,8 +510,36 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
         for p in pieces:
             for fc in p['faces']:
                 face_piece[tuple(fc)] = p
+        if BAIJIA:
+            fig = plt.figure(figsize=(8.27, 11.69), facecolor='#ffffff')
+            ax = fig.add_axes([0, 0, 1, 1]); ax.set_xlim(0, A4[0]); ax.set_ylim(A4[1], 0); ax.axis('off')
+            ax.text(MARGIN, MARGIN + 2, '六角三菱 · 菱形模板 1:1(A4 竖向,不要缩放)与拼法', fontsize=11, weight='bold', va='top')
+            Sx = baijia.S; hh = Sx * np.sqrt(3) / 2
+            def rh(cx, cy, ang, scale=1.0, **kw):
+                pts = [(0, 0), (Sx, 0), (Sx + Sx * np.cos(np.radians(60)), Sx * np.sin(np.radians(60))), (Sx * np.cos(np.radians(60)), Sx * np.sin(np.radians(60)))]
+                a = np.radians(ang); R_ = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+                P = (np.array(pts) - np.array([Sx * 0.75, hh / 2])) * scale @ R_.T + np.array([cx, cy])
+                ax.add_patch(Polygon(P, closed=True, **kw))
+            rh(60, 60, 0, fc='#fff', ec='#1d1c19', lw=1.0); rh(60, 60, 0, scale=(Sx + 2 * SEAM) / Sx, fc='none', ec='#1d1c19', lw=0.8, ls=(0, (3, 2)))
+            ax.text(60, 60, f'菱形 60°\n边 {Sx:.0f} mm\n虚线 = 含 {SEAM:.0f} mm 缝份', ha='center', va='center', fontsize=7)
+            # a sample of pieced cloth, 1:1
+            ax.add_patch(Rectangle((MARGIN, 100), A4[0] - 2 * MARGIN, 120, fc='none', ec='#1d1c19', lw=0.8))
+            for poly, col in baijia.cubes(0, 0, A4[0] - 2 * MARGIN, 120, 'body'):
+                pts = baijia.clip_rect([(MARGIN + u, 220 - v) for u, v in poly], MARGIN, 100, A4[0] - MARGIN, 220)
+                if pts:
+                    ax.add_patch(Polygon(pts, closed=True, fc=col, ec='#1d1c19', lw=0.3))
+            ax.text(MARGIN, 226, '拼好的样子(1:1):每个「方块」= 顶一片浅色 + 左一片中色 + 右一片深色,三片都是不同的布。', fontsize=7.5, va='top')
+            how = ['1. 用卡纸照模板剪菱形纸衬(不含缝份),布照虚线剪,布包着纸衬疏缝一圈 —— 英式纸衬拼法,手缝最稳;机缝的话按实线留 7 mm 缝份,Y 形接缝处停针。',
+                   '2. 三片一组先拼成一个方块(先左右两片缝成 V,再压上顶片),再把方块一列一列接起来;按面积把三块布(伞盖、伞沿、身体)分别拼够。',
+                   '3. 拼好的布熨平、背面烫轻薄粘衬(布片多、缝份多,衬一下才好剪);然后把裁片页上的围条 / 平片放上去描线剪。',
+                   '4. 台阶的棱(裁片上黑色窄条)夹一条 10 mm 的黑色斜裁滚边一起缝;脸是整块红缎,四周黑框 8 mm,眼洞、鼻孔锁边;后背整块黑缎;底座、脚用藏蓝缎。',
+                   '5. 其余和格子布版一样:围条首尾接成圈,一层层往上,顶上留口翻面,装内芯,底部拉链封口。']
+            yy = 240
+            for ln in how:
+                ax.text(MARGIN, yy, ln, fontsize=7.6, va='top', wrap=True); yy += 9
+            pdf.savefig(fig); plt.close(fig)
         if extra:
-            extra(pdf, plt, Rectangle, dict(cells=cells, dims=dims, pieces=pieces, byid=byid, face_piece=face_piece, cell=CELL, gingham=gingham))
+            extra(pdf, plt, Rectangle, dict(cells=cells, dims=dims, pieces=pieces, byid=byid, face_piece=face_piece, cell=CELL, gingham=gingham, style=STYLE))
 
         # ---- six views with piece ids
         fig, axes = plt.subplots(2, 3, figsize=(11.69, 8.27), facecolor='#f6f5f0')
@@ -403,11 +557,15 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
             for (u, v), (fc, p) in nearest.items():
                 uu = -(u + 1) if flip else u
                 col = p['cols'][p['faces'].index(fc)] if p['kind'] == 'strip' else p['cells'][v - p['v0']][u - p['u0']]
-                ax.add_patch(Rectangle((uu, v), 1, 1, fc=byid[col]['light'], ec='#1d1c19', lw=0.4))
-                for qi in range(3):
-                    for qj in range(3):
-                        if qi % 2 == 1 or qj % 2 == 1:
-                            ax.add_patch(Rectangle((uu + qi / 3, v + qj / 3), 1 / 3, 1 / 3, fc=byid[col]['dark'], ec='none', alpha=1 if qi % 2 == 1 and qj % 2 == 1 else 0.45))
+                if BAIJIA:
+                    zc = {'face': '#d9736f', 'back': '#3a3936', 'base': '#5a6b9c', 'cap': '#bfe0c8', 'brim': '#f3dfa6', 'body': '#f0c3cf'}[baijia.zone_of(fc, CELL)]
+                    ax.add_patch(Rectangle((uu, v), 1, 1, fc=zc, ec='#1d1c19', lw=0.4))
+                else:
+                    ax.add_patch(Rectangle((uu, v), 1, 1, fc=byid[col]['light'], ec='#1d1c19', lw=0.4))
+                    for qi in range(3):
+                        for qj in range(3):
+                            if qi % 2 == 1 or qj % 2 == 1:
+                                ax.add_patch(Rectangle((uu + qi / 3, v + qj / 3), 1 / 3, 1 / 3, fc=byid[col]['dark'], ec='none', alpha=1 if qi % 2 == 1 and qj % 2 == 1 else 0.45))
             # one label per piece at the centre of its visible cells
             lab = defaultdict(list)
             for (u, v), (fc, p) in nearest.items():
@@ -421,7 +579,7 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
             span_u = dims[ua]; span_v = dims[va]
             ax.set_xlim((-span_u - 1) if flip else -1, 1 if flip else span_u + 1); ax.set_ylim(-1, span_v + 1)
             ax.set_title(NAME[(axis, sign)] + ' · 这一面上的布片编号', fontsize=10)
-        fig.suptitle('六个方向(红虚线 = 眼睛区,★ = 开眼洞的布片;一个编号 = 一块布,围条会绕过转角)', fontsize=12)
+        fig.suptitle('六个方向(红虚线 = 眼睛区,★ = 开眼洞的布片;一个编号 = 一块布,围条会绕过转角)' + (' · 底色 = 用哪块布:绿伞盖 黄伞沿 粉身体 红脸 黑背 蓝底' if BAIJIA else ''), fontsize=12)
         pdf.savefig(fig, facecolor='#f6f5f0'); plt.close(fig)
 
         # ---- pieces to scale (strips chunked to the page width)
@@ -453,7 +611,10 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
             ax.plot([MARGIN, MARGIN + 50], [PAGE[1] - 5, PAGE[1] - 5], color='#1d1c19', lw=1); ax.text(MARGIN + 52, PAGE[1] - 4.3, '50 mm 校准', fontsize=7, va='center')
             for it, x, y, w, h in pg:
                 p = it['p']; fid = p['col']
-                gingham(ax, x, y, w, h, byid[fid], Rectangle)
+                if BAIJIA:
+                    paint_baijia(ax, it, x, y, w, h, pieces, cells, Rectangle, Polygon)
+                else:
+                    gingham(ax, x, y, w, h, byid[fid], Rectangle)
                 ax.add_patch(Rectangle((x, y), w, h, fc='none', ec='#1d1c19', lw=0.9))
                 if False:
                     for j, row in enumerate(it['cols']):
@@ -469,7 +630,9 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
                 for j in range(1, it['h']):
                     ax.plot([x + SEAM, x + w - SEAM], [y + SEAM + j * CELL] * 2, color=ink(fid), lw=0.35, alpha=0.4)
                 title = f"#{p['id']}{it['tag']}{'★' if p.get('eye') else ''}"
-                sub = f"{byid[fid]['zh']} · {'围条 第' + str(p['row'] + 1) + '层' if p['kind'] == 'strip' else NAME[(1, p['sign'])].split()[0] + '平片'} · {it['w']}×{it['h']} 格"
+                zname = {'face': '脸(红缎+黑框)', 'back': '后背(黑)', 'base': '底座(藏蓝)', 'cap': '伞盖 百家布', 'brim': '伞沿 百家布', 'body': '身体 百家布'}
+                zones = sorted({zname[baijia.zone_of(fc, CELL)] for fc in (p['faces'][it['a']:it['b']] if p['kind'] == 'strip' else p['faces'])}) if BAIJIA else [byid[fid]['zh']]
+                sub = f"{' + '.join(zones)} · {'围条 第' + str(p['row'] + 1) + '层' if p['kind'] == 'strip' else NAME[(1, p['sign'])].split()[0] + '平片'} · {it['w']}×{it['h']} 格"
                 ax.text(x + w / 2, y + h / 2 - (3 if min(w, h) > 30 else 0), title, ha='center', va='center', fontsize=12 if min(w, h) > 30 else 8, weight='bold', color=ink(fid),
                         bbox=dict(boxstyle='round,pad=0.25', fc='white', ec='none', alpha=0.75))
                 if min(w, h) > 30:
@@ -526,7 +689,7 @@ def write_pdf(cells, dims, pieces, byid, eye, out, other, design, cutouts, pads,
             pdf.savefig(fig); plt.close(fig)
 
 
-def preview(cells, byid, out, views=None, cutouts=(), eye=None):
+def preview(cells, byid, out, views=None, cutouts=(), eye=None, pieces=None):
     try:
         import trimesh
         from trimesh.creation import box
@@ -539,7 +702,13 @@ def preview(cells, byid, out, views=None, cutouts=(), eye=None):
         print('preview skipped:', e); return
     # every exposed face as a 7×7 gingham of small quads (3 tones), so the preview shows the checks
     faces = exposed(cells)
-    N = 7
+    BAIJIA = STYLE == 'baijia' and pieces is not None
+    N = 16 if BAIJIA else 7
+    face_piece = {}
+    if BAIJIA:
+        for p in pieces:
+            for k, fc in enumerate(p['faces']):
+                face_piece[tuple(fc)] = (p, k)
     tri = {}                                                       # (fabric, tone) → (verts, faces)
     def add(key, quad, outward=None):
         if outward is not None and np.dot(np.cross(np.array(quad[1]) - np.array(quad[0]), np.array(quad[2]) - np.array(quad[0])), outward) < 0:
@@ -552,6 +721,9 @@ def preview(cells, byid, out, views=None, cutouts=(), eye=None):
         for i in range(N):
             for j in range(N):
                 tone = 'dark' if (i % 2 and j % 2) else 'mid' if (i % 2 or j % 2) else 'light'
+                if BAIJIA:
+                    p, k = face_piece[(axis, sign, x, y, z)]
+                    fid, tone = cloth_at((axis, sign, x, y, z), p, k, (i + 0.5) / N, (j + 0.5) / N, pieces, cells), 'x'
                 q = [o + i * du + j * dv, o + (i + 1) * du + j * dv, o + (i + 1) * du + (j + 1) * dv, o + i * du + (j + 1) * dv]
                 q = [np.array([p[0], p[2], p[1]]) for p in q]     # renderer frame: (x, depth, up)
                 nrm = np.zeros(3); nrm[(0, 2, 1)[axis]] = sign     # the face's outward normal, renderer frame
@@ -578,7 +750,7 @@ def preview(cells, byid, out, views=None, cutouts=(), eye=None):
             m = trimesh.Trimesh(vertices=np.array(v), faces=np.array(f), process=False)
             meshes.append((m, matplotlib.colors.to_rgb({'_eye': '#171a26', '_pupil': '#7fe3ff', '_nose': '#55524a'}[fid]), 1.0)); continue
         m = trimesh.Trimesh(vertices=np.array(v), faces=np.array(f), process=False)
-        col = byid[fid][tone] if tone != 'mid' else byid[fid]['mid']
+        col = fid if tone == 'x' else (byid[fid][tone] if tone != 'mid' else byid[fid]['mid'])
         meshes.append((m, matplotlib.colors.to_rgb(col), 1.0))
     views = views or [('从前面(脸)看', 205, 18), ('从后面看', 35, 22)]
     fig, ax = plt.subplots(1, len(views), figsize=(6 * len(views), 6), facecolor='#f6f5f0')
@@ -588,5 +760,5 @@ def preview(cells, byid, out, views=None, cutouts=(), eye=None):
 
 
 if __name__ == '__main__':
-    configure(*(sys.argv[3:7] + ['35', '7', 'blocks', '2'][len(sys.argv) - 3:]))
+    configure(*(sys.argv[3:8] + ['35', '7', 'blocks', '2', 'gingham'][len(sys.argv) - 3:]))
     main(sys.argv[1], sys.argv[2], os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'design', 'moony_v2.filmap.json'))

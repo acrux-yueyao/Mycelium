@@ -100,12 +100,17 @@ def assembly_page(pdf, plt, Rectangle, ctx):
         ax = fig.add_axes([0.05 + k * 0.33, 0.12, 0.3, 0.76]); ax.set_aspect('equal'); ax.axis('off')
         # silhouette: nearest exposed cell per (u, y)
         seen = {}
-        for (x, y, z), col in cells.items():
+        for (x, y, z), col in sorted(cells.items(), key=lambda kv: kv[0][2] if ua == 0 else kv[0][0]):
             u = x if ua == 0 else z
             seen.setdefault((u, y), col)
+        tint = {'face': '#d9736f', 'back': '#3a3936', 'base': '#5a6b9c', 'cap': '#bfe0c8', 'brim': '#f3dfa6', 'body': '#f0c3cf'}
         for (u, y), col in seen.items():
             uu = (dims[ua] - 1 - u) if flip else u
-            gingham(ax, uu * CELL, y * CELL, CELL, CELL, byid[col], Rectangle)
+            if ctx.get('style') == 'baijia':
+                zn = 'face' if (ua == 0 and 1 <= y <= 3 and not flip) else {0: 'base', 4: 'brim'}.get(y, 'body' if y < 4 else 'cap')
+                ax.add_patch(Rectangle((uu * CELL, y * CELL), CELL, CELL, fc=tint[zn], ec='none'))
+            else:
+                gingham(ax, uu * CELL, y * CELL, CELL, CELL, byid[col], Rectangle)
             ax.add_patch(Rectangle((uu * CELL, y * CELL), CELL, CELL, fc='none', ec='#1d1c19', lw=0.5))
         if ua == 0:
             ax.add_patch(Rectangle((core['x0'], core['y0']), CORE[0], CORE[1], fc='white', ec='#c0342e', lw=1.2, alpha=0.85))
@@ -142,13 +147,13 @@ def assembly_page(pdf, plt, Rectangle, ctx):
     pdf.savefig(fig, facecolor='#f6f5f0'); plt.close(fig)
 
 
-def main(out):
+def main(out, style='baijia'):
     os.makedirs(out, exist_ok=True)
     cutouts, pads, *_ = features()
     dims = [len(LAYERS[0][0]), len(LAYERS), len(LAYERS[0])]
     design = {
-        'title': '像素 Moony · 格子布版',
-        'short': '像素 Moony',
+        'title': '像素 Moony · 格子布版' if style == 'gingham' else '百家衣 Moony',
+        'short': '像素 Moony' if style == 'gingham' else '百家衣 Moony',
         'subtitle': 'Pixel Moony — a mosaic plush drawn on a coarse grid, sized around the board',
         'notes': ['外形是重新画的:伞盖 · 伞沿 · 方身体 · 带两只脚的底座,每一层都是整齐的方块,不是方块套件直接缩的。',
                   f'身体内腔 {3 * CELL:.0f} × {3 * CELL:.0f} mm,内芯 {CORE[0]} × {CORE[1]} × {CORE[2]} 装主板 {BOARD[0]} × {BOARD[1]};眼睛在第 {EYE_ROW + 1} 层正面,鼻子(ToF)在第 {NOSE_ROW + 1} 层。',
@@ -159,11 +164,20 @@ def main(out):
         'pads_note': '12 片铜箔:头顶 · 伞盖左右 · 脸颊左右 · 额头 · 侧身左右 · 后背 · 底 · 鼻尖 · 后脑勺 — 位置和布片编号见装配图。',
         'views': [('从前面(脸)看', 205, 16), ('斜前方', 235, 20), ('从后面看', 40, 22)],
     }
+    if style == 'baijia':
+        design['subtitle'] = 'Baijiayi Moony — the pixel silhouette, dressed in a hundred families\' cloth'
+        design['notes'] = ['外轮廓还是像素 Moony(伞盖 · 伞沿 · 方身体 · 带脚的底座);布面不再一格一块,而是先拼好一大块「百家布」再剪裁片,拼法照民国百家衣的六角三菱。',
+                           f'身体内腔 {3 * CELL:.0f} × {3 * CELL:.0f} mm,内芯 {CORE[0]} × {CORE[1]} × {CORE[2]} 装主板 {BOARD[0]} × {BOARD[1]};眼睛在第 {EYE_ROW + 1} 层正面的红缎脸板上,鼻子(ToF)在第 {NOSE_ROW + 1} 层。',
+                           '六角三菱 = 三片 60° 菱形拼一个假立体小方块(顶浅、左中、右深),每片菱形一种布 —— 上海纺织服饰博物馆的民国百家衣、北服的百衲童裤都是这种拼法。',
+                           '围条 = 一层所有竖面连成的一圈,平片 = 台阶面;台阶的棱上夹黑滚边(像百家衣领襟的黑边),裁片上画成黑色窄条。',
+                           '脸:整块红缎(前襟红)加 8 mm 黑框,红框 = 眼洞 26 × 20 ×2 和鼻孔 ⌀12;后背整块黑缎(后背黑);底座和脚藏蓝缎(蓝 =「拦」)。',
+                           '布从哪来:每片菱形可以是一个人给的一块布;哪一片是谁的,记在布谱上。']
+        design['steps'] = []
     vox = {'vox': voxels(), 'eye': {'x0': FACE_X0, 'x1': FACE_X1, 'y0': EYE_ROW, 'y1': EYE_ROW, 'z': FACE_Z},
            'cutouts': cutouts, 'pads': [dict(p, face=list(p['face'])) for p in pads], 'design': design, 'dims': dims}
     vp = os.path.join(out, 'pixel.vox.json')
     json.dump(vox, open(vp, 'w'), ensure_ascii=False)
-    patchwork.configure(CELL, SEAM, 'blocks', 1)
+    patchwork.configure(CELL, SEAM, 'blocks', 1, style)
     patchwork.main(vp, out, os.path.join(os.path.dirname(os.path.dirname(HERE)), 'design', 'moony_v2.filmap.json'), extra=assembly_page)
     c = core_box()
     print(f'core x {c["x0"]:.0f}–{c["x1"]:.0f}  y {c["y0"]:.0f}–{c["y1"]:.0f}  z {c["z0"]:.0f}–{c["z1"]:.0f} mm; '
@@ -171,4 +185,4 @@ def main(out):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1] if len(sys.argv) > 1 else 'out')
+    main(sys.argv[1] if len(sys.argv) > 1 else 'out', sys.argv[2] if len(sys.argv) > 2 else 'baijia')

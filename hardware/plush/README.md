@@ -22,4 +22,15 @@ python3 hardware/plush/pixel_moony.py out      # patchwork.pdf(封面 · 装配�
 
 外形在脚本顶部的 `LAYERS`(每层一张 ASCII 图,`.` 空 `r` 玫瑰 `l` 丁香 `s` 天蓝 `m` 苔绿),眼睛 / 鼻子 / 12 片铜箔的位置在 `features()`。改完重跑即可。裁片由 patchwork.py 的同一套流程切出来(围条 + 平片 + 邻接编号),脸那条围条上印着眼洞和鼻孔,黄标签是铜箔位置。
 
+### 百家衣版(默认)
+
+外轮廓不变,布面按民国百家衣的「六角三菱」先拼成一大块布再剪裁片:三片 60° 菱形(边 22 mm)拼一个假立体小方块,顶浅、左中、右深,每片菱形一种布;台阶的棱上夹黑滚边;脸是整块红缎加黑框(前襟红),后背整块黑缎(后背黑),底座和脚藏蓝缎(蓝 =「拦」)。参考见 `ref/baijiayi-sources.md`。
+
+```
+python3 hardware/plush/pixel_moony.py out            # 百家衣版(默认)
+python3 hardware/plush/pixel_moony.py out gingham    # 四色格子布版
+```
+
+拼法、颜色池、菱形边长在 `baijia.py` 顶部(`S`、`PALETTE`、`POOLS`);PDF 第 2 页是 1:1 菱形模板和拼法,封面有每块布要拼多少片菱形。
+
 `moony_plush.py` 是一个圆顶蘑菇(非马赛克)方案,留着没用。
